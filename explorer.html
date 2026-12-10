@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timbre space explorer</title>
+<style>
+  :root { color-scheme: light; }
+  body { font: 14px system-ui, sans-serif; margin: 16px; max-width: 1000px; }
+  #wrap { display: flex; gap: 20px; flex-wrap: wrap; }
+  canvas { border: 1px solid #888; max-width: 100%; touch-action: none; background: #fff; }
+  .ctl { min-width: 270px; flex: 1; }
+  label { display: block; margin: 10px 0 2px; }
+  input[type=range] { width: 100%; }
+  input[type=text], input[type=number] { width: 7em; }
+  button { padding: 6px 12px; margin: 4px 4px 4px 0; }
+  pre { background: #f0f0f0; padding: 8px; font-size: 12px; min-height: 5em; }
+  #msg { color: #b00; }
+  #fit { font-size: 12px; color: #555; margin: 4px 0; }
+  select { padding: 3px 6px; font: inherit; }
+</style>
+</head>
+<body>
+<h2>Timbre space explorer</h2>
+<p id="msg"></p>
+<div id="wrap">
+  <canvas id="c" width="560" height="560"></canvas>
+  <div class="ctl">
+    <button id="tone">Start tone</button>
+    <button id="note">Play note once</button>
+    <p id="aud" style="font-size:12px;margin:2px 0 8px"></p>
+
+    <label>Mode: <select id="mode">
+      <option value="features">Features (axis model)</option>
+      <option value="blend">Blend (nearest timbres)</option>
+    </select></label>
+    <p id="fit"></p>
+    <label>X axis: <input type="text" id="ax" value="dim 1"> = <span id="vx">0.00</span></label>
+    <input type="range" id="sx" min="-1.15" max="1.15" step="0.001" value="0">
+    <label>Y axis: <input type="text" id="ay" value="dim 2"> = <span id="vy">0.00</span></label>
+    <input type="range" id="sy" min="-1.15" max="1.15" step="0.001" value="0">
+
+    <label>Moment of the note held by the tone: <span id="vh">300</span> ms</label>
+    <input type="range" id="hold" min="0" max="900" step="5" value="300">
+    <label>Output level: <span id="vv">70%</span></label>
+    <input type="range" id="vol" min="0" max="1" step="0.01" value="0.7">
+    <label id="krow">Neighbors blended (K): <input type="number" id="k" min="1" max="40" value="3"></label>
+
+    <p>Mix at this position:</p>
+    <pre id="mix"></pre>
+    <p style="font-size:12px">Click a dot to hear that timbre. Click or drag on the plot, or use the sliders, to move.
+    Dashed dots are hybrids.</p>
+  </div>
+</div>
+
+<script>
+const CSV_URL = 'timbre_space_2d.csv';   // columns: name,x,y
+const DIR = 'analysis/data_files/';                 // NAME.json from extract_partials.py
+const MODEL_URL = 'analysis/axis_model.json';       // from axis_interpretation.py
+const K_MAX = 40, R = 1.15;
+const TARGET_PEAK = 1.0;   // every blend is normalised to this peak, so loudness is not a cue
+let f0Ref = 310;           // common pitch: all stimuli onto one harmonic grid
+
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d');
+let pts = [], snd = {}, ctx = null, master = null, bank = [], playing = false, cx = 0, cy = 0;
+let an = null, abuf = null;
+let model = null, mode = 'features', resid = null;
+let NP = 10, TF = 201, hopF = 4.9887;   // partial and frame grid shared with the measured timbres
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + ' -> HTTP ' + r.status);
+  return r;
+}
+
+async function load() {
+  try {
+    const text = await (await getJSON(CSV_URL)).text();
+    pts = text.trim().split(/\r?\n/).slice(1).map(l => l.split(',')).map(r => ({
+      name: r[0].trim(), x: +r[1], y: +r[2], hyb: r[0].trim().startsWith('hyb_') }));
+    for (const p of pts) snd[p.name] = await (await getJSON(DIR + p.name + '.json')).json();
+    // Pitch-lock. The stimuli are one harmony number apart but not one pitch:
+    // guitar sits an octave below the rest (f0 = 155 Hz vs ~310 Hz), and averaging
+    // f0 across a blend drags the pitch when you move near it. Give every sound
+    // the same f0 and keep its harmonic ratios, so pitch stops moving.
+    const f0s = pts.map(p => snd[p.name].f0).sort((a, b) => a - b);
+    f0Ref = f0s[Math.floor(f0s.length / 2)];
+    for (const p of pts) {
+      const s = snd[p.name];
+      s.f0 = f0Ref;
+      // Onset-align: piano, clarinet and ssax have 350-600 ms of leading silence in
+      // the extracted clips, so a fixed "hold" time would fall in silence for them.
+      const env = s.amps[0].map((_, t) => s.amps.reduce((a, row) => a + row[t], 0));
+      const on = env.findIndex(v => v >= 0.05 * Math.max(...env));
+      if (on > 0) s.amps = s.amps.map(row => row.slice(on));
+    }
+    NP = Math.max(...pts.map(p => snd[p.name].ratios.length));
+    TF = Math.max(...pts.map(p => snd[p.name].amps[0].length));
+    hopF = snd[pts[0].name].hop_ms;
+    try {
+      model = await (await getJSON(MODEL_URL)).json();
+      if (model.n !== pts.length) $('msg').textContent = 'The axis model was fitted on ' +
+        model.n + ' sounds but the plot has ' + pts.length + ': re-run axis_interpretation.py.';
+      setMode(mode);
+      buildResidual();
+    } catch (e) {
+      $('msg').textContent = MODEL_URL + ' unavailable (' + e.message + '): blend mode only.';
+      setMode('blend');
+    }
+    set(0, 0);
+  } catch (e) {
+    $('msg').textContent = 'Load failed: ' + e.message +
+      '. Serve this folder with "python -m http.server" and open http://localhost:8000/explorer.html';
+  }
+}
+
+// ---- interpolation
+function weights(x, y) {
+  let K = parseInt($('k').value, 10);
+  if (Number.isNaN(K)) K = 3;                 // empty field
+  K = Math.max(1, Math.min(K, pts.length));   // K=0 means one neighbour, not the old fallback of 3
+  const d = pts.map(p => ({ p, d: Math.hypot(p.x - x, p.y - y) })).sort((a, b) => a.d - b.d).slice(0, K);
+  if (d[0].d < 1e-6) return [{ p: d[0].p, w: 1 }];
+  const w = d.map(o => 1 / (o.d * o.d)), s = w.reduce((a, b) => a + b);
+  return d.map((o, i) => ({ p: o.p, w: w[i] / s }));
+}
+
+function blend(ws) {
+  const ss = ws.map(o => snd[o.p.name]);
+  const M = Math.min(K_MAX, Math.max(...ss.map(s => s.ratios.length)));
+  const T = Math.max(...ss.map(s => s.amps[0].length));
+  const ratios = new Float64Array(M), wsum = new Float64Array(M);
+  const amps = Array.from({ length: M }, () => new Float64Array(T));
+  ws.forEach((o, k) => {
+    const s = ss[k];
+    for (let i = 0; i < Math.min(M, s.ratios.length); i++) {
+      ratios[i] += o.w * s.ratios[i]; wsum[i] += o.w;
+      const row = s.amps[i];
+      for (let t = 0; t < T; t++) amps[i][t] += o.w * (t < row.length ? row[t] : 0);   // shorter = already decayed
+    }
+  });
+  for (let i = 0; i < M; i++) ratios[i] /= wsum[i];   // missing partials add zero amplitude, not zero frequency
+  normalise(amps, M, T);
+  return { f0: f0Ref, ratios, amps, T, hop: ss[0].hop_ms };
+}
+
+// Every position is normalised to the same peak, so loudness is not a cue.
+function normalise(amps, M, T) {
+  let pk = 0;
+  for (let t = 0; t < T; t++) {
+    let sum = 0;
+    for (let i = 0; i < M; i++) sum += amps[i][t];
+    if (sum > pk) pk = sum;
+  }
+  const g = pk > 0 ? TARGET_PEAK / pk : 0;
+  for (let i = 0; i < M; i++) for (let t = 0; t < T; t++) amps[i][t] *= g;
+}
+
+// ---- features: position -> descriptors -> a parametric voice
+// The model is fitted by axis_interpretation.py. Driving the whole predicted
+// descriptor bundle is what makes an axis mean what its label says, rather
+// than following whichever property happens to correlate best.
+function predicted(x, y) {
+  const zx = (x - model.x_mean) / model.x_sd, zy = (y - model.y_mean) / model.y_sd;
+  const f = {};
+  model.features.forEach((k, j) => {
+    const z = model.synth.c0[j] + model.synth.bx[j] * zx + model.synth.by[j] * zy;
+    f[k] = Math.max(model.lo[j], Math.min(model.hi[j], model.centre[j] + model.scale[j] * z));
+  });
+  return f;
+}
+
+// Partial amplitudes landing on a target centroid, spread and odd/even balance.
+const scratch = new Float64Array(64);
+
+function gauss(C, S, od, lf, out) {
+  const n = lf.length;
+  let odd = 0, even = 0;
+  for (let i = 0; i < n; i++) {
+    const w = Math.exp(-((lf[i] - C) ** 2) / (2 * S * S));
+    scratch[i] = w;
+    if (i % 2) even += w; else odd += w;
+  }
+  const g = Math.pow(10, (od - 20 * Math.log10((odd + 1e-12) / (even + 1e-12))) / 20);
+  let sum = 0, cen = 0;
+  for (let i = 0; i < n; i++) {
+    const a = i % 2 ? scratch[i] : scratch[i] * g;
+    if (out) out[i] = a;
+    sum += a; cen += a * lf[i];
+  }
+  sum = sum || 1e-12;
+  const c = cen / sum;
+  let v = 0;
+  for (let i = 0; i < n; i++) v += (i % 2 ? scratch[i] : scratch[i] * g) * (lf[i] - c) ** 2;
+  return { c, s: Math.sqrt(v / sum) };
+}
+
+// The centroid is not monotone in the centre once the odd/even weighting is
+// recomputed inside, so bracket it with a coarse scan before refining.
+function bestCentre(targetC, S, od, lf) {
+  const lo = lf[0], hi = lf[lf.length - 1] + 1;
+  let best = lo, bc = Infinity;
+  for (let i = 0; i <= 24; i++) {
+    const q = lo + (hi - lo) * i / 24;
+    const e = Math.abs(gauss(q, S, od, lf).c - targetC);
+    if (e < bc) { bc = e; best = q; }
+  }
+  let step = (hi - lo) / 24;
+  for (let k = 0; k < 12; k++) {
+    step /= 2;
+    let nb = best, ne = bc;
+    for (let s = -1; s <= 1; s += 2) {
+      const e = Math.abs(gauss(best + s * step, S, od, lf).c - targetC);
+      if (e < ne) { ne = e; nb = best + s * step; }
+    }
+    best = nb; bc = ne;
+  }
+  return best;
+}
+
+// Width that gives the requested spread at a given centroid. One solve per note
+// is enough: sliding the centre across the partial grid barely changes it.
+function solveSpread(targetC, targetS, od, lf) {
+  let S = targetS;
+  for (let i = 0; i < 5; i++) {
+    const r = gauss(bestCentre(targetC, S, od, lf), S, od, lf);
+    const next = Math.max(0.05, Math.min(3, S * targetS / Math.max(r.s, 1e-3)));
+    if (Math.abs(next - S) < 1e-4) break;
+    S = next;
+  }
+  return S;
+}
+
+// Amplitudes for a centroid target at a given width (see solveSpread).
+function spectrum(targetC, S, od, lf, out) {
+  out = out || new Float64Array(lf.length);
+  gauss(bestCentre(targetC, S, od, lf), S, od, lf, out);
+  return out;
+}
+
+// Partials 1..NP at the reference pitch: the same grid, pitch and frame clock
+// as the measured timbres, so the two modes are directly comparable.
+function parametric(x, y) {
+  const f = predicted(x, y);
+  const lf = Array.from({ length: NP }, (_, i) => Math.log2(f0Ref * (i + 1)));
+  const amps = Array.from({ length: NP }, () => new Float64Array(TF));
+  const tauA = Math.max(0.002, Math.pow(10, f.log_attack)) / 2.3;
+  const col = new Float64Array(NP);
+  const width = solveSpread((f.centroid_onset + f.centroid_sustain) / 2, f.spread, f.odd_even, lf);
+  for (let t = 0; t < TF; t++) {
+    const sec = t * hopF / 1000;
+    // the centroid sliding from onset to sustain *is* brightness_slope
+    const C = f.centroid_sustain + (f.centroid_onset - f.centroid_sustain) * Math.exp(-sec / 0.1);
+    spectrum(C, width, f.odd_even, lf, col);
+    const env = (1 - Math.exp(-sec / tauA)) * Math.pow(10, f.decay_db_s * sec / 20);
+    for (let i = 0; i < NP; i++) amps[i][t] = col[i] * env;
+  }
+  return { f0: f0Ref, ratios: Array.from({ length: NP }, (_, i) => i + 1), amps, T: TF, hop: hopF };
+}
+
+function invert(A) {
+  const n = A.length, M = A.map((row, i) => row.concat(Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))));
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c] || 1e-12;
+    for (let j = 0; j < 2 * n; j++) M[c][j] /= d;
+    for (let r = 0; r < n; r++) if (r !== c) {
+      const f = M[r][c];
+      if (f) for (let j = 0; j < 2 * n; j++) M[r][j] -= f * M[c][j];
+    }
+  }
+  return M.map(row => row.slice(n));
+}
+
+// Residual of the 17 measured timbres against what the model predicts for them,
+// interpolated in log amplitude. An interpolating RBF is exact at its nodes, so
+// clicking a dot gives back that instrument and not the model's version of it.
+function buildResidual() {
+  const eps = 1e-6, A0 = model.anchors, nA = A0.length, K = NP * TF;
+  const base = A0.map(a => parametric(a.x, a.y));
+  const delta = A0.map((a, i) => {
+    const s = snd[a.name], row = new Float64Array(K);
+    for (let j = 0; j < NP; j++) for (let t = 0; t < TF; t++) {
+      const m = t < s.amps[j].length ? s.amps[j][t] : 0;
+      row[j * TF + t] = Math.log(m + eps) - Math.log(base[i].amps[j][t] + eps);
+    }
+    return row;
+  });
+  const nn = A0.map((p, i) => Math.min(...A0.map((q, j) => i === j ? Infinity : Math.hypot(p.x - q.x, p.y - q.y))));
+  const h = Math.max(0.15, nn.sort((a, b) => a - b)[Math.floor(nA / 2)]);
+  const phi = A0.map(p => A0.map(q => Math.exp(-(((p.x - q.x) ** 2 + (p.y - q.y) ** 2) / (h * h)))));
+  const inv = invert(phi);
+  const coef = A0.map(() => new Float64Array(K));
+  for (let i = 0; i < nA; i++) for (let j = 0; j < nA; j++) {
+    const w = inv[i][j];
+    if (!w) continue;
+    for (let k = 0; k < K; k++) coef[i][k] += w * delta[j][k];
+  }
+  resid = { h, eps, coef, pts: A0.map(a => ({ x: a.x, y: a.y })) };
+}
+
+function synth(x, y) {
+  const b = parametric(x, y);
+  if (resid) {
+    const w = resid.pts.map(p => Math.exp(-(((x - p.x) ** 2 + (y - p.y) ** 2) / (resid.h * resid.h))));
+    for (let i = 0; i < NP; i++) for (let t = 0; t < TF; t++) {
+      let l = Math.log(b.amps[i][t] + resid.eps);
+      for (let j = 0; j < w.length; j++) l += w[j] * resid.coef[j][i * TF + t];
+      b.amps[i][t] = Math.max(0, Math.exp(l) - resid.eps);
+    }
+  }
+  normalise(b.amps, NP, TF);
+  return b;
+}
+
+function current() {
+  return mode === 'features' && model ? synth(cx, cy) : blend(weights(cx, cy));
+}
+
+function setMode(m) {
+  mode = m;
+  $('mode').value = m;
+  $('krow').style.display = m === 'blend' ? 'block' : 'none';
+  if (model) {
+    $('ax').value = model.axes[0].label;
+    $('ay').value = model.axes[1].label;
+    $('fit').textContent = model.axes.map(a =>
+      a.name + ': ' + a.detail + ' (r=' + a.stat.toFixed(2) + ', p=' + a.p.toFixed(2) + ')').join(' · ') +
+      ' · n=' + model.n;
+  }
+  draw();
+  updateHold();
+}
+
+// ---- audio
+// Live output meter. If the browser or the OS is muting this tab the bars stay
+// flat while everything else looks fine, which is otherwise impossible to tell
+// apart from "the patch is silent".
+function showAudio() {
+  if (!ctx) return;
+  let lvl = ' · level --';
+  if (an) {
+    an.getFloatTimeDomainData(abuf);
+    let s = 0; for (let i = 0; i < abuf.length; i++) s += abuf[i] * abuf[i];
+    const rms = Math.sqrt(s / abuf.length);
+    const n = Math.round(Math.min(1, rms / 0.3) * 10);
+    lvl = ' · level ' + '|'.repeat(n) + '.'.repeat(10 - n) + ' (' + (20 * Math.log10(rms + 1e-9)).toFixed(0) + ' dBFS)';
+  }
+  $('aud').textContent = 'audio: ' + ctx.state + ' · ' + ctx.sampleRate + ' Hz' + lvl;
+}
+
+function ensureAudio() {
+  if (ctx) return true;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) { $('msg').textContent = 'This browser has no Web Audio support.'; return false; }
+  try {
+    ctx = new AC();
+    master = ctx.createGain(); master.gain.value = +$('vol').value;
+    master.connect(ctx.destination);
+    an = ctx.createAnalyser(); an.fftSize = 1024; abuf = new Float32Array(an.fftSize);
+    master.connect(an);
+  } catch (e) {
+    ctx = null;
+    $('msg').textContent = 'Could not start audio: ' + e.message;
+    return false;
+  }
+  ctx.addEventListener('statechange', showAudio);
+  for (let i = 0; i < K_MAX; i++) {
+    const o = ctx.createOscillator(), gn = ctx.createGain();
+    gn.gain.value = 0; o.connect(gn); gn.connect(master); o.start();
+    bank.push({ o, gn });
+  }
+  setInterval(showAudio, 200);
+  return true;
+}
+
+function frameAmp(a, pos) {
+  const i = Math.min(Math.floor(pos), a.length - 2), f = pos - i;
+  return a[i] * (1 - f) + a[i + 1] * f;
+}
+
+function updateHold() {
+  if (!playing || !pts.length) return;
+  const b = current();
+  const pos = Math.max(0, Math.min(+$('hold').value / b.hop, b.T - 1.001));
+  const now = ctx.currentTime, nyq = ctx.sampleRate * 0.45;
+  bank.forEach((n, i) => {
+    const f = i < b.ratios.length ? b.ratios[i] * b.f0 : 0;
+    if (f > 0 && f < nyq) {
+      n.o.frequency.setTargetAtTime(f, now, 0.02);
+      n.gn.gain.setTargetAtTime(frameAmp(b.amps[i], pos), now, 0.02);
+    } else n.gn.gain.setTargetAtTime(0, now, 0.02);
+  });
+}
+
+function playNote() {
+  if (!pts.length) return;
+  if (!ensureAudio()) return;
+  ctx.resume(); showAudio();
+  const b = current();
+  const t0 = ctx.currentTime + 0.03, dur = (b.T - 1) * b.hop / 1000, nyq = ctx.sampleRate * 0.45;
+  const fadeN = Math.round(60 / b.hop);   // 60 ms fade-out, like the stimuli
+  b.ratios.forEach((r, i) => {
+    const f = r * b.f0; if (f >= nyq) return;
+    const o = ctx.createOscillator(), gn = ctx.createGain();
+    o.frequency.value = f;
+    const curve = Float32Array.from(b.amps[i], (v, t) => v * Math.max(0, Math.min(1, (b.T - 1 - t) / fadeN)));
+    gn.gain.setValueAtTime(0, ctx.currentTime);
+    gn.gain.setValueCurveAtTime(curve, t0, dur);
+    o.connect(gn); gn.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  });
+}
+
+// ---- drawing and state
+const toPx = (x, y) => [(x / R + 1) / 2 * cv.width, (1 - y / R) / 2 * cv.height];
+
+// Convex hull, so the region the 17 measured timbres actually cover is visible.
+function hull() {
+  const p = pts.map(o => [o.x, o.y]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const q of p) {
+    while (lo.length > 1 && cross(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop();
+    lo.push(q);
+  }
+  for (let i = p.length - 1; i >= 0; i--) {
+    const q = p[i];
+    while (up.length > 1 && cross(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop();
+    up.push(q);
+  }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+
+function draw() {
+  const W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  if (pts.length > 2) {
+    g.beginPath();
+    hull().forEach(([x, y], i) => { const [qx, qy] = toPx(x, y); i ? g.lineTo(qx, qy) : g.moveTo(qx, qy); });
+    g.closePath(); g.fillStyle = '#f4f6f8'; g.fill();
+  }
+  g.strokeStyle = '#ccc'; g.lineWidth = 1;
+  const [ox, oy] = toPx(0, 0);
+  g.beginPath(); g.moveTo(ox, 0); g.lineTo(ox, H); g.moveTo(0, oy); g.lineTo(W, oy); g.stroke();
+  g.fillStyle = '#444'; g.font = '13px system-ui';
+  g.textAlign = 'center'; g.fillText($('ax').value, W / 2, H - 6);
+  g.save(); g.translate(14, H / 2); g.rotate(-Math.PI / 2); g.fillText($('ay').value, 0, 0); g.restore();
+
+  const near = pts.length ? weights(cx, cy) : [];
+  g.strokeStyle = '#c60'; g.lineWidth = 1.5;
+  const [px, py] = toPx(cx, cy);
+  near.forEach(o => { const [qx, qy] = toPx(o.p.x, o.p.y); g.globalAlpha = 0.25 + 0.75 * o.w;
+    g.beginPath(); g.moveTo(px, py); g.lineTo(qx, qy); g.stroke(); });
+  g.globalAlpha = 1;
+
+  g.font = '11px system-ui'; g.textAlign = 'left';
+  pts.forEach(p => {
+    const [qx, qy] = toPx(p.x, p.y);
+    g.beginPath(); g.arc(qx, qy, 5, 0, 7);
+    if (p.hyb) { g.setLineDash([2, 2]); g.strokeStyle = '#06a'; g.stroke(); g.setLineDash([]); }
+    else { g.fillStyle = '#06a'; g.fill(); }
+    g.fillStyle = '#222'; g.fillText(p.name.replace(/^hyb_/, 'h:'), qx + 8, qy + 4);
+  });
+  g.strokeStyle = '#c00'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(px - 9, py); g.lineTo(px + 9, py); g.moveTo(px, py - 9); g.lineTo(px, py + 9); g.stroke();
+
+  if (mode === 'features' && model) {
+    const f = predicted(cx, cy), hz = c => Math.round(Math.pow(2, c)) + ' Hz';
+    $('mix').textContent =
+      'onset centroid   ' + hz(f.centroid_onset) + '\n' +
+      'sustain centroid ' + hz(f.centroid_sustain) + '\n' +
+      'spread           ' + f.spread.toFixed(2) + ' oct\n' +
+      'odd / even       ' + f.odd_even.toFixed(1) + ' dB\n' +
+      'attack           ' + Math.round(Math.pow(10, f.log_attack) * 1000) + ' ms\n' +
+      'decay            ' + f.decay_db_s.toFixed(1) + ' dB/s';
+  } else {
+    $('mix').textContent = near.map(o => (o.w * 100).toFixed(0).padStart(3) + '%  ' + o.p.name).join('\n');
+  }
+}
+
+function set(x, y) {
+  cx = Math.max(-R, Math.min(R, x)); cy = Math.max(-R, Math.min(R, y));
+  $('sx').value = cx; $('sy').value = cy;
+  $('vx').textContent = cx.toFixed(2); $('vy').textContent = cy.toFixed(2);
+  draw(); updateHold();
+}
+
+// ---- interaction
+function evPos(e) {
+  const r = cv.getBoundingClientRect(), s = cv.width / r.width;
+  const px = (e.clientX - r.left) * s, py = (e.clientY - r.top) * s;
+  return { px, py, x: (px / cv.width * 2 - 1) * R, y: -(py / cv.height * 2 - 1) * R, s };
+}
+let down = false;
+cv.onpointerdown = e => {
+  down = true;
+  if (!playing) toggleTone();   // dragging the plot is the main gesture: it must make sound by itself
+  try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  const q = evPos(e);
+  const hit = pts.find(p => { const [a, b] = toPx(p.x, p.y); return Math.hypot(a - q.px, b - q.py) < 12 * q.s; });
+  if (hit) { set(hit.x, hit.y); playNote(); } else set(q.x, q.y);
+};
+cv.onpointermove = e => { if (down) { const q = evPos(e); set(q.x, q.y); } };
+cv.onpointerup = () => { down = false; };
+
+$('sx').oninput = () => set(+$('sx').value, cy);
+$('sy').oninput = () => set(cx, +$('sy').value);
+$('hold').oninput = () => { $('vh').textContent = $('hold').value; updateHold(); };
+$('vol').oninput = () => { $('vv').textContent = Math.round(+$('vol').value * 100) + '%'; if (master) master.gain.value = +$('vol').value; };
+$('k').oninput = () => set(cx, cy);
+$('ax').oninput = $('ay').oninput = draw;
+function toggleTone() {
+  if (!ensureAudio()) return;
+  ctx.resume(); showAudio();
+  playing = !playing;
+  $('tone').textContent = playing ? 'Stop tone' : 'Start tone';
+  if (playing) updateHold(); else bank.forEach(n => n.gn.gain.setTargetAtTime(0, ctx.currentTime, 0.03));
+}
+
+$('note').onclick = playNote;
+$('tone').onclick = toggleTone;
+$('mode').onchange = () => setMode($('mode').value);
+
+load();
+</script>
+</body>
+</html>

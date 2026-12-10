@@ -1,0 +1,23 @@
+Property fitting: correlation of acoustic descriptors with MDS axes
+n = 17
+all stimuli measured at the reference pitch (f0 = 310.9 Hz), so f0 and inharmonicity have no variance and are dropped
+
+descriptor             r(dim1)   r(dim2)   R (both)
+---------------------------------------------------
+log_attack               -0.21     -0.63       0.66
+centroid_onset           -0.08     -0.35       0.36
+centroid_sustain         -0.16     -0.78       0.79
+brightness_slope         -0.14     -0.76       0.77
+spread                    0.30     -0.30       0.42
+flux                      0.38      0.10       0.39
+odd_even                  0.07      0.47       0.48
+sustain_db               -0.00     -0.81       0.81
+decay_db_s                0.01     -0.81       0.81
+
+Best single-axis explanations:
+  dim1: flux (r=+0.38), spread (r=+0.30), log_attack (r=-0.21)
+  dim2: decay_db_s (r=-0.81), sustain_db (r=-0.81), centroid_sustain (r=-0.78)
+
+Axis models (ridge, lambda=1, 1000 permutations):
+  dim1: more restless, shorter attack | max|r| = 0.38, p = 0.643
+  dim2: faster fade, gets darker | max|r| = 0.81, p = 0.006

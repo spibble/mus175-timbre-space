@@ -1,0 +1,10 @@
+name: mus175
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - pip
+  - numpy
+  - pip:
+    - -r requirements.txt
+
